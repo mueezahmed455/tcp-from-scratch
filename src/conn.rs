@@ -74,6 +74,9 @@ pub struct TcpConn {
     pub mss: usize,
     pub initial_rto_ms: u64,
     pub max_rto_ms: u64,
+    /// Per-segment retransmit cap; aborting closes the connection and clears queues.
+    // shortcut: queue entry count is not bounded by a send window; add snd_wnd gating before untrusted callers.
+    pub max_retx: u32,
     pub time_wait_ms: u64,
     pub retransmits: u64,
     pub suppressed_dup_acks: u64,
@@ -108,6 +111,7 @@ impl TcpConn {
             mss: 256,
             initial_rto_ms: 80,
             max_rto_ms: 1600,
+            max_retx: 16,
             time_wait_ms: 400,
             retransmits: 0,
             suppressed_dup_acks: 0,
@@ -182,10 +186,19 @@ impl TcpConn {
         self.retx_queue.len()
     }
 
+    pub fn pending_ooo(&self) -> usize {
+        self.ooo.len()
+    }
+
     pub fn tick(&mut self, now_ms: u64) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        let mut exhausted = false;
         for entry in &mut self.retx_queue {
             if now_ms >= entry.sent_at_ms.saturating_add(entry.rto_ms) {
+                if entry.retries >= self.max_retx {
+                    exhausted = true;
+                    break;
+                }
                 out.push(entry.packet.clone());
                 entry.sent_at_ms = now_ms;
                 entry.rto_ms = entry.rto_ms.saturating_mul(2).min(self.max_rto_ms);
@@ -193,6 +206,12 @@ impl TcpConn {
                 self.last_rto_ms = entry.rto_ms;
                 self.retransmits += 1;
             }
+        }
+        if exhausted {
+            self.state = TcpState::Closed;
+            self.retx_queue.clear();
+            self.ooo.clear();
+            return Vec::new();
         }
         if self.state == TcpState::TimeWait
             && let Some(deadline) = self.time_wait_until
@@ -297,7 +316,7 @@ impl TcpConn {
 
         if seg.header.flags.fin {
             let fseq = seg.header.seq.wrapping_add(seg.payload.len() as u32);
-            if !self.peer_fin_done {
+            if !self.peer_fin_done && self.peer_fin_seq.is_none() && seq_ge(fseq, self.rcv_nxt) {
                 self.peer_fin_seq = Some(fseq);
             }
             need_ack = true;
@@ -387,7 +406,17 @@ impl TcpConn {
             self.rcv_nxt = self.rcv_nxt.wrapping_add(slice.len() as u32);
             self.drain_ooo();
         } else {
-            self.ooo.push((start, slice.to_vec()));
+            let end = start.wrapping_add(slice.len() as u32);
+            let covered = self
+                .ooo
+                .iter()
+                .any(|(s, b)| seq_ge(start, *s) && seq_le(end, s.wrapping_add(b.len() as u32)));
+            if !covered {
+                self.ooo.retain(|(s, b)| {
+                    !(seq_ge(*s, start) && seq_le(s.wrapping_add(b.len() as u32), end))
+                });
+                self.ooo.push((start, slice.to_vec()));
+            }
         }
     }
 

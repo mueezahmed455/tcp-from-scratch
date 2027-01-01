@@ -327,3 +327,89 @@ fn http_parse_and_format_and_errors() {
         Err(HttpError::BodyLengthMismatch { expected: 10, actual: 5 })
     );
 }
+
+fn establish() -> (TcpConn, TcpConn) {
+    let mut client = TcpConn::new(CIP, 50_000, SIP, 80, 100);
+    let mut server = TcpConn::new(SIP, 80, CIP, 50_000, 200);
+    server.listen();
+    let syn = client.connect(0);
+    let syn_ack = server.on_ip_packet(&syn[0], 10).unwrap();
+    let ack = client.on_ip_packet(&syn_ack[0], 20).unwrap();
+    server.on_ip_packet(&ack[0], 30).unwrap();
+    (client, server)
+}
+
+fn raw_c2s_pkt(seq: u32, ack: u32, flags: TcpFlags, payload: &[u8]) -> Vec<u8> {
+    let seg = TcpSegment::new(50_000, 80, seq, ack, flags, 4096, payload.to_vec());
+    let tcp = seg.serialize(CIP, SIP).unwrap();
+    Ipv4Header::wrap_packet(CIP, SIP, PROTO_TCP, &tcp).unwrap()
+}
+
+#[test]
+fn peer_fin_seq_ignores_stale_and_subsequent_fins() {
+    let (_client, mut server) = establish();
+    assert_eq!(server.rcv_nxt, 101);
+
+    // Stale FIN behind rcv_nxt must be ignored and not poison peer_fin_seq.
+    let stale_fin = raw_c2s_pkt(100, 201, TcpFlags { fin: true, ack: true, ..Default::default() }, &[]);
+    server.on_ip_packet(&stale_fin, 40).unwrap();
+    assert_eq!(server.state, TcpState::Established);
+
+    // Out-of-order FIN at 105 is recorded once; a bogus FIN at 101 afterwards must not overwrite it.
+    let real_fin = raw_c2s_pkt(105, 201, TcpFlags { fin: true, ack: true, ..Default::default() }, &[]);
+    server.on_ip_packet(&real_fin, 50).unwrap();
+    let bogus_fin = raw_c2s_pkt(101, 201, TcpFlags { fin: true, ack: true, ..Default::default() }, &[]);
+    server.on_ip_packet(&bogus_fin, 60).unwrap();
+    assert_eq!(server.state, TcpState::Established);
+
+    // Filling the gap 101..105 consumes the originally recorded FIN at 105.
+    let gap = raw_c2s_pkt(101, 201, TcpFlags { ack: true, ..Default::default() }, b"abcd");
+    server.on_ip_packet(&gap, 70).unwrap();
+    assert_eq!(server.state, TcpState::CloseWait);
+    assert_eq!(server.recv_data(), b"abcd");
+    assert_eq!(server.rcv_nxt, 106);
+}
+
+#[test]
+fn ooo_deduplicates_duplicate_and_contained_segments() {
+    let (_client, mut server) = establish();
+    let ooo = raw_c2s_pkt(105, 201, TcpFlags { ack: true, ..Default::default() }, b"WXYZ");
+    for t in 0..10 {
+        server.on_ip_packet(&ooo, 40 + t).unwrap();
+    }
+    assert_eq!(server.pending_ooo(), 1);
+
+    // Contained sub-slice is ignored.
+    let sub = raw_c2s_pkt(106, 201, TcpFlags { ack: true, ..Default::default() }, b"XY");
+    server.on_ip_packet(&sub, 60).unwrap();
+    assert_eq!(server.pending_ooo(), 1);
+
+    // Superset replaces the existing smaller entry.
+    let sup = raw_c2s_pkt(105, 201, TcpFlags { ack: true, ..Default::default() }, b"WXYZ!");
+    server.on_ip_packet(&sup, 70).unwrap();
+    assert_eq!(server.pending_ooo(), 1);
+
+    let gap = raw_c2s_pkt(101, 201, TcpFlags { ack: true, ..Default::default() }, b"abcd");
+    server.on_ip_packet(&gap, 80).unwrap();
+    assert_eq!(server.pending_ooo(), 0);
+    assert_eq!(server.recv_data(), b"abcdWXYZ!");
+}
+
+#[test]
+fn retransmit_aborts_after_max_retx() {
+    let mut client = TcpConn::new(CIP, 50_000, SIP, 80, 1);
+    client.initial_rto_ms = 100;
+    client.max_rto_ms = 800;
+    client.max_retx = 2;
+
+    assert_eq!(client.connect(0).len(), 1);
+    assert_eq!(client.tick(100).len(), 1);
+    assert_eq!(client.tick(300).len(), 1);
+    assert_eq!(client.state, TcpState::SynSent);
+    assert_eq!(client.pending_retx(), 1);
+
+    // Third timeout exceeds max_retx = 2 -> abort and clear queue.
+    assert!(client.tick(700).is_empty());
+    assert_eq!(client.state, TcpState::Closed);
+    assert_eq!(client.pending_retx(), 0);
+}
