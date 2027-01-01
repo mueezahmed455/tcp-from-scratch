@@ -1,0 +1,6 @@
+[package]
+name = "tcp-from-scratch"
+version = "0.1.0"
+edition = "2024"
+description = "Userspace IPv4/TCP wire codec, RFC 793 state machine, retransmit simulator, and minimal HTTP/1.1 framing in pure Rust std."
+license = "MIT"
