@@ -1,5 +1,7 @@
 # tcp-from-scratch
 
+[![CI](https://github.com/mueezahmed455/tcp-from-scratch/actions/workflows/ci.yml/badge.svg)](https://github.com/mueezahmed455/tcp-from-scratch/actions/workflows/ci.yml)
+
 Pure Rust (`std`-only, edition 2024, zero external crates) userspace IPv4/TCP implementation demonstrating RFC 791/793 wire bytes, checksums, connection state management, reliable retransmission, and minimal HTTP/1.1 framing over a deterministic lossy link.
 
 ## Scope
